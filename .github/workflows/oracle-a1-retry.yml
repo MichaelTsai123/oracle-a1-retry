@@ -2,7 +2,7 @@ name: Oracle A1 capacity retry
 
 on:
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "*/5 * * * *"
   workflow_dispatch:
 
 concurrency:
@@ -17,15 +17,18 @@ permissions:
 jobs:
   try-launch:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
       - name: Install Oracle SDK
         run: pip install --quiet oci
-      - name: Try to launch (once)
+
+      - name: Try to launch (loop)
         id: attempt
         env:
           OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
@@ -34,15 +37,42 @@ jobs:
           OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
           OCI_REGION: ap-osaka-1
         run: |
-          set +e
-          output="$(python3 try_launch.py)"
-          status=$?
-          echo "$output"
-          result="$(echo "$output" | tail -n 1)"
-          echo "result=$result" >> "$GITHUB_OUTPUT"
-          if [ "$result" = "NO_CAPACITY" ]; then exit 0; fi
-          exit $status
-      - name: Notify and stop once the machine exists
+          end=$((SECONDS + 270))
+          while true; do
+            set +e
+            output="$(python3 try_launch.py)"
+            status=$?
+            set -e
+            echo "$output"
+            result="$(echo "$output" | tail -n 1)"
+            if echo "$output" | grep -q MICRO_LAUNCHED; then
+              echo "micro=yes" >> "$GITHUB_OUTPUT"
+            fi
+            if [ "$result" = "LAUNCHED" ] || [ "$result" = "EXISTS" ]; then
+              echo "result=$result" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if [ "$result" = "ERROR" ]; then
+              echo "result=ERROR" >> "$GITHUB_OUTPUT"
+              exit $status
+            fi
+            if [ $SECONDS -ge $end ]; then
+              echo "result=NO_CAPACITY" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 30
+          done
+
+      - name: Notify micro launches
+        if: steps.attempt.outputs.micro == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh issue create \
+            --title "Oracle Micro machine grabbed" \
+            --body "A free E2.1.Micro instance was created in Osaka."
+
+      - name: Notify and stop once the A1 machine exists
         if: steps.attempt.outputs.result == 'LAUNCHED' || steps.attempt.outputs.result == 'EXISTS'
         env:
           GH_TOKEN: ${{ github.token }}
