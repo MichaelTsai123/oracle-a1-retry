@@ -46,14 +46,12 @@ def main() -> int:
     network = oci.core.VirtualNetworkClient(config)
     identity = oci.identity.IdentityClient(config)
 
-    for inst in compute.list_instances(compartment_id=tenancy).data:
-        if inst.display_name == DISPLAY_NAME and inst.lifecycle_state not in (
-            "TERMINATED",
-            "TERMINATING",
-        ):
-            print(f"already exists: {inst.lifecycle_state} {inst.shape}")
-            print("EXISTS")
-            return 0
+    instances = [
+        i
+        for i in compute.list_instances(compartment_id=tenancy).data
+        if i.lifecycle_state not in ("TERMINATED", "TERMINATING")
+    ]
+    a1_exists = any(i.display_name == DISPLAY_NAME for i in instances)
 
     availability_domain = identity.list_availability_domains(
         compartment_id=tenancy
@@ -90,6 +88,53 @@ def main() -> int:
         print("ERROR")
         return 1
     print("image:", image.display_name)
+
+    # Also grab the two free E2.1.Micro instances (separate allowance).
+    micro_names = {i.display_name for i in instances if i.shape == "VM.Standard.E2.1.Micro"}
+    missing_micros = [n for n in ("micro-1", "micro-2") if n not in micro_names]
+    if missing_micros:
+        micro_images = compute.list_images(
+            compartment_id=tenancy,
+            operating_system="Canonical Ubuntu",
+            operating_system_version="24.04",
+            shape="VM.Standard.E2.1.Micro",
+            sort_by="TIMECREATED",
+            sort_order="DESC",
+        ).data
+        micro_image = next(
+            (i for i in micro_images if "Minimal" in i.display_name),
+            micro_images[0] if micro_images else None,
+        )
+        if micro_image:
+            for name in missing_micros:
+                try:
+                    compute.launch_instance(
+                        oci.core.models.LaunchInstanceDetails(
+                            compartment_id=tenancy,
+                            availability_domain=availability_domain,
+                            display_name=name,
+                            shape="VM.Standard.E2.1.Micro",
+                            source_details=oci.core.models.InstanceSourceViaImageDetails(
+                                source_type="image",
+                                image_id=micro_image.id,
+                                boot_volume_size_in_gbs=50,
+                            ),
+                            create_vnic_details=oci.core.models.CreateVnicDetails(
+                                subnet_id=subnet.id, assign_public_ip=True
+                            ),
+                            metadata={"ssh_authorized_keys": SSH_PUBLIC_KEY},
+                        )
+                    )
+                    print(f"micro launched: {name}")
+                except oci.exceptions.ServiceError as exc:
+                    print(f"micro {name} failed: {exc.status} {exc.code}")
+                    if exc.status == 429:
+                        break
+
+    if a1_exists:
+        print("A1 already exists")
+        print("EXISTS")
+        return 0
 
     # Always Free A1 allowance first at full size, then half size.
     for ocpus, memory_gb in [(2, 12), (1, 6)]:
