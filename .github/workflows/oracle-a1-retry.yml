@@ -1,0 +1,53 @@
+name: Oracle A1 capacity retry
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: oracle-a1-retry
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write
+  issues: write
+
+jobs:
+  try-launch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Oracle SDK
+        run: pip install --quiet oci
+      - name: Try to launch (once)
+        id: attempt
+        env:
+          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCI_REGION: ap-osaka-1
+        run: |
+          set +e
+          output="$(python3 try_launch.py)"
+          status=$?
+          echo "$output"
+          result="$(echo "$output" | tail -n 1)"
+          echo "result=$result" >> "$GITHUB_OUTPUT"
+          if [ "$result" = "NO_CAPACITY" ]; then exit 0; fi
+          exit $status
+      - name: Notify and stop once the machine exists
+        if: steps.attempt.outputs.result == 'LAUNCHED' || steps.attempt.outputs.result == 'EXISTS'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh issue create \
+            --title "Oracle A1 machine is ready (${{ steps.attempt.outputs.result }})" \
+            --body "The muse-auto-approve instance now exists in Osaka. This workflow is disabling itself. Next step: install Docker over SSH, then sign in to muse.ai once on the machine."
+          gh workflow disable "Oracle A1 capacity retry"
