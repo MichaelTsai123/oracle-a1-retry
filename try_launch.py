@@ -125,7 +125,7 @@ def main() -> int:
                             metadata={"ssh_authorized_keys": SSH_PUBLIC_KEY},
                         )
                     )
-                    print(f"micro launched: {name}")
+                    print(f"MICRO_LAUNCHED {name}")
                 except oci.exceptions.ServiceError as exc:
                     print(f"micro {name} failed: {exc.status} {exc.code}")
                     if exc.status == 429:
