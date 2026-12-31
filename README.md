@@ -5,24 +5,36 @@ Retries launching Oracle Cloud Always Free instances in Osaka
 
 ## What it grabs
 
-- **VM.Standard.A1.Flex** — 2 OCPU / 12 GB first, falls back to
-  1 OCPU / 6 GB. Ubuntu 24.04 Minimal (aarch64), 50 GB boot volume,
-  public IP.
+- **VM.Standard.A1.Flex** — 2 OCPU / 12 GB first; if only a half-size
+  1 OCPU / 6 GB fits, it grabs that and keeps retrying for a second
+  1 OCPU / 6 GB until the A1 total reaches 2 OCPU. Ubuntu 24.04
+  Minimal (aarch64), 47 GB boot volume, public IP.
 - **VM.Standard.E2.1.Micro** x2 — Ubuntu 24.04 Minimal (x86),
-  50 GB boot volume each, public IP.
+  47 GB boot volume each, public IP.
 
-All within the Always Free allowance (200 GB total block storage).
-No paid resources, no account upgrade.
+All within the Always Free allowance: four machines x 47 GB = 188 GB,
+under the 200 GB total block storage cap. No paid resources, no
+account upgrade.
 
 ## How it works
 
 - `try_launch.py` — one attempt: checks what already exists, then
   tries to launch whatever is missing. Credentials come only from
   environment variables. Logs never print OCIDs or account info.
-- `.github/workflows/oracle-a1-retry.yml` — starts every 5 minutes,
-  retries every 30 seconds for about 4.5 minutes per run.
-  Opens a GitHub Issue when a Micro is grabbed, and when the A1
-  instance exists (then disables itself).
+  Availability domain / subnet / image lookups are cached in a local
+  file for the duration of a run (gitignored; it contains OCIDs).
+- `.github/workflows/oracle-a1-retry.yml` — a schedule fires every
+  5 minutes, but each run loops for about 5h40m (GitHub often delays
+  or drops scheduled runs), and the concurrency group queues the next
+  run to take over. Attempts normally wait 30-45 seconds (with
+  jitter). Consecutive 429 rate limits back off 60 -> 120 -> 300
+  seconds; a normal no-capacity result resets the staircase. Auth
+  errors (401/403) fail immediately, other errors wait 120 seconds
+  and stop the run after 10 in a row; a crash or unrecognized result
+  counts as an error, never as no-capacity.
+- A GitHub Issue is opened as soon as any machine (Micro or A1) is
+  grabbed. The workflow only disables itself once everything is in:
+  A1 total 2 OCPU **and** both Micro machines.
 
 ## Setup
 
@@ -43,7 +55,9 @@ No paid resources, no account upgrade.
 ## Notes
 
 - Public repo = unlimited free Actions minutes. Secrets stay hidden.
-- GitHub scheduled runs can be delayed a few minutes; that is normal.
+- GitHub scheduled runs can be delayed or dropped; the long loop and
+  the queued next run cover that. A code change takes effect on the
+  next run that starts, not in a run already in progress.
 - To stop: disable the workflow in the Actions tab, and delete the
   API key in the Oracle console.
 
@@ -56,21 +70,31 @@ Always Free 免費機器，直到有容量為止。
 
 ## 搶什麼
 
-- **VM.Standard.A1.Flex** 一台 — 先搶 2 OCPU / 12 GB，搶不到退
-  1 OCPU / 6 GB。Ubuntu 24.04 Minimal（aarch64）、50 GB 硬碟、公開 IP。
+- **VM.Standard.A1.Flex** — 先搶 2 OCPU / 12 GB；如果只有半台
+  1 OCPU / 6 GB 進得去，就先拿半台，再繼續搶第二台 1 OCPU / 6 GB，
+  直到 A1 總量滿 2 OCPU。Ubuntu 24.04 Minimal（aarch64）、
+  47 GB 硬碟、公開 IP。
 - **VM.Standard.E2.1.Micro** 兩台 — Ubuntu 24.04 Minimal（x86）、
-  各 50 GB 硬碟、公開 IP。
+  各 47 GB 硬碟、公開 IP。
 
-全部在 Always Free 免費額度內（硬碟合計上限 200 GB），
-不選付費資源、不升級帳號。
+全部在 Always Free 免費額度內：四台 x 47 GB = 188 GB，低於硬碟
+合計上限 200 GB。不選付費資源、不升級帳號。
 
 ## 怎麼運作
 
 - `try_launch.py` — 試一次：先確認哪些機器已存在，再補搶缺的。
-  憑證只從環境變數讀，log 不印 OCID 和帳號資訊。
-- `.github/workflows/oracle-a1-retry.yml` — 每 5 分鐘啟動一輪，
-  裡面每 30 秒試一次、連試約 4 分半。搶到 Micro 會開 Issue 通知；
-  A1 建好也會開 Issue 通知，然後把自己停用。
+  憑證只從環境變數讀，log 不印 OCID 和帳號資訊。可用區／子網路／
+  映像查詢結果會快取在本機檔案，同一輪內不用重複查（該檔已
+  gitignore，裡面有 OCID，不要提交）。
+- `.github/workflows/oracle-a1-retry.yml` — 排程每 5 分鐘觸發，
+  但每一輪自己迴圈約 5 小時 40 分（GitHub 排程常延遲或被丟棄），
+  下一輪會排隊接力。平常每 30-45 秒試一次（帶隨機抖動）；
+  連續吃 429 限流就階梯退避 60 → 120 → 300 秒，出現正常沒容量
+  就重置。認證錯誤（401/403）立刻失敗，其他錯誤等 120 秒、
+  連續 10 次停下這一輪；程式崩潰或結果看不懂一律算錯誤，
+  不會被當成沒容量。
+- 搶到任何一台（Micro 或 A1）就立刻開 Issue 通知。全部到齊才
+  停用自己：A1 總量滿 2 OCPU **而且**兩台 Micro 都在。
 
 ## 設定步驟
 
@@ -91,6 +115,7 @@ Always Free 免費機器，直到有容量為止。
 ## 注意
 
 - 公開 repo 的 Actions 免費無上限，Secrets 不會被看到。
-- GitHub 排程有時延遲幾分鐘，正常。
+- GitHub 排程有時延遲或被丟棄，靠長迴圈和排隊接力補上。
+  改版只對之後新開始的輪次生效，正在跑的那輪不受影響。
 - 想停：Actions 分頁把 workflow Disable，
   Oracle 主控台把那組 API 金鑰刪掉。
