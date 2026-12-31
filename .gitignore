@@ -1,0 +1,5 @@
+# Lookup cache written by try_launch.py during a workflow run.
+# It contains OCIDs and must never be committed.
+.oracle-lookup-cache.json
+launch-events.txt
+__pycache__/
