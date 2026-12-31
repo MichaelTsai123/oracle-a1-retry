@@ -17,7 +17,7 @@ permissions:
 jobs:
   try-launch:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
 
@@ -28,7 +28,7 @@ jobs:
       - name: Install Oracle SDK
         run: pip install --quiet oci
 
-      - name: Try to launch (loop)
+      - name: Try to launch (long loop)
         id: attempt
         env:
           OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
@@ -36,9 +36,19 @@ jobs:
           OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
           OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
           OCI_REGION: ap-osaka-1
+          GH_TOKEN: ${{ github.token }}
         run: |
-          end=$((SECONDS + 270))
+          # GitHub often delays or drops scheduled runs, so one run keeps
+          # trying for about 5h40m instead of relying on a fresh start
+          # every few minutes. The concurrency group above queues the
+          # next run, which takes over when this one ends.
+          end=$((SECONDS + 20400))
+          micro_notified=0
+          consecutive_errors=0
+          attempt=0
           while true; do
+            attempt=$((attempt + 1))
+            echo "--- attempt $attempt at $(date -u +%H:%M:%S) UTC ---"
             set +e
             output="$(python3 try_launch.py)"
             status=$?
@@ -47,24 +57,49 @@ jobs:
             result="$(echo "$output" | tail -n 1)"
             if echo "$output" | grep -q MICRO_LAUNCHED; then
               echo "micro=yes" >> "$GITHUB_OUTPUT"
+              if [ "$micro_notified" -eq 0 ]; then
+                micro_notified=1
+                if gh issue create \
+                  --title "Oracle Micro machine grabbed" \
+                  --body "A free E2.1.Micro instance was created in Osaka."; then
+                  echo "micro_notified=yes" >> "$GITHUB_OUTPUT"
+                else
+                  echo "micro issue create failed; will be reported at the end"
+                fi
+              fi
             fi
             if [ "$result" = "LAUNCHED" ] || [ "$result" = "EXISTS" ]; then
               echo "result=$result" >> "$GITHUB_OUTPUT"
               exit 0
             fi
             if [ "$result" = "ERROR" ]; then
-              echo "result=ERROR" >> "$GITHUB_OUTPUT"
-              exit $status
+              if echo "$output" | grep -Eq "service error: (401|403)"; then
+                echo "result=ERROR" >> "$GITHUB_OUTPUT"
+                exit $status
+              fi
+              consecutive_errors=$((consecutive_errors + 1))
+              echo "transient error $consecutive_errors in a row; backing off"
+              if [ "$consecutive_errors" -ge 10 ]; then
+                echo "result=ERROR" >> "$GITHUB_OUTPUT"
+                exit $status
+              fi
+              sleep 120
+            else
+              consecutive_errors=0
+              if [ $SECONDS -ge $end ]; then
+                echo "result=NO_CAPACITY" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              sleep 30
             fi
             if [ $SECONDS -ge $end ]; then
               echo "result=NO_CAPACITY" >> "$GITHUB_OUTPUT"
               exit 0
             fi
-            sleep 30
           done
 
       - name: Notify micro launches
-        if: steps.attempt.outputs.micro == 'yes'
+        if: steps.attempt.outputs.micro == 'yes' && steps.attempt.outputs.micro_notified != 'yes'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
