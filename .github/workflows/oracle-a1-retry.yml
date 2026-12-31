@@ -42,11 +42,27 @@ jobs:
           # trying for about 5h40m instead of relying on a fresh start
           # every few minutes. The concurrency group above queues the
           # next run, which takes over when this one ends.
+          #
+          # Result handling per attempt (last line of try_launch.py):
+          #   COMPLETE     A1 total 2 OCPU + both Micros: stop, notify.
+          #   NO_CAPACITY  wait 30s + up to 15s jitter, keep trying.
+          #   RATE_LIMITED staircase backoff 60 -> 120 -> 300s (capped)
+          #                for consecutive 429s; NO_CAPACITY resets it.
+          #   ERROR        auth errors fail immediately; other errors
+          #                wait 120s and give up after 10 in a row.
+          # A non-zero exit code or an unrecognized result is an ERROR,
+          # never silently treated as NO_CAPACITY.
           end=$((SECONDS + 20400))
-          micro_notified=0
           consecutive_errors=0
+          consecutive_rate_limits=0
           attempt=0
+          last_result=NO_CAPACITY
+          : > launch-events.txt
           while true; do
+            if [ "$attempt" -gt 0 ] && [ "$SECONDS" -ge "$end" ]; then
+              echo "result=$last_result" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
             attempt=$((attempt + 1))
             echo "--- attempt $attempt at $(date -u +%H:%M:%S) UTC ---"
             set +e
@@ -54,65 +70,112 @@ jobs:
             status=$?
             set -e
             echo "$output"
-            result="$(echo "$output" | tail -n 1)"
-            if echo "$output" | grep -q MICRO_LAUNCHED; then
-              echo "micro=yes" >> "$GITHUB_OUTPUT"
-              if [ "$micro_notified" -eq 0 ]; then
-                micro_notified=1
-                if gh issue create \
-                  --title "Oracle Micro machine grabbed" \
-                  --body "A free E2.1.Micro instance was created in Osaka."; then
-                  echo "micro_notified=yes" >> "$GITHUB_OUTPUT"
-                else
-                  echo "micro issue create failed; will be reported at the end"
-                fi
+            result="$(printf '%s\n' "$output" | tail -n 1)"
+            if [ "$status" -ne 0 ]; then
+              result=ERROR
+            fi
+            case "$result" in
+              COMPLETE|NO_CAPACITY|RATE_LIMITED|ERROR) ;;
+              *)
+                echo "unrecognized result '$result'; treating as ERROR"
+                result=ERROR
+                status=1
+                ;;
+            esac
+            last_result="$result"
+
+            # Notify immediately when a machine is grabbed. A COMPLETE
+            # result is covered by the completion issue below instead.
+            events="$(printf '%s\n' "$output" \
+              | grep -E '^(MICRO_LAUNCHED|A1_LAUNCHED) ' || true)"
+            if [ -n "$events" ] && [ "$result" != "COMPLETE" ]; then
+              printf '%s\n' "$events" >> launch-events.txt
+              if gh issue create \
+                --title "Oracle free machine grabbed" \
+                --body "Grabbed in Osaka:
+          $(cat launch-events.txt)
+
+          The retry workflow keeps running until the A1 total reaches 2 OCPU and both Micro machines exist."; then
+                : > launch-events.txt
+                echo "pending_launch_notice=no" >> "$GITHUB_OUTPUT"
+              else
+                echo "launch issue create failed; will retry at the end"
+                echo "pending_launch_notice=yes" >> "$GITHUB_OUTPUT"
               fi
             fi
-            if [ "$result" = "LAUNCHED" ] || [ "$result" = "EXISTS" ]; then
-              echo "result=$result" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            if [ "$result" = "ERROR" ]; then
-              if echo "$output" | grep -Eq "service error: (401|403)"; then
-                echo "result=ERROR" >> "$GITHUB_OUTPUT"
-                exit $status
-              fi
-              consecutive_errors=$((consecutive_errors + 1))
-              echo "transient error $consecutive_errors in a row; backing off"
-              if [ "$consecutive_errors" -ge 10 ]; then
-                echo "result=ERROR" >> "$GITHUB_OUTPUT"
-                exit $status
-              fi
-              sleep 120
-            else
-              consecutive_errors=0
-              if [ $SECONDS -ge $end ]; then
-                echo "result=NO_CAPACITY" >> "$GITHUB_OUTPUT"
+
+            case "$result" in
+              COMPLETE)
+                echo "result=COMPLETE" >> "$GITHUB_OUTPUT"
                 exit 0
-              fi
-              sleep 30
-            fi
-            if [ $SECONDS -ge $end ]; then
-              echo "result=NO_CAPACITY" >> "$GITHUB_OUTPUT"
+                ;;
+              NO_CAPACITY)
+                consecutive_errors=0
+                consecutive_rate_limits=0
+                sleep_seconds=$((30 + RANDOM % 16))
+                ;;
+              RATE_LIMITED)
+                consecutive_errors=0
+                consecutive_rate_limits=$((consecutive_rate_limits + 1))
+                case "$consecutive_rate_limits" in
+                  1) sleep_seconds=60 ;;
+                  2) sleep_seconds=120 ;;
+                  *) sleep_seconds=300 ;;
+                esac
+                echo "rate limited $consecutive_rate_limits in a row; sleeping ${sleep_seconds}s"
+                ;;
+              ERROR)
+                if printf '%s\n' "$output" | grep -Eq '^auth error: (401|403)'; then
+                  echo "auth error; failing immediately"
+                  echo "result=ERROR" >> "$GITHUB_OUTPUT"
+                  if [ "$status" -eq 0 ]; then status=1; fi
+                  exit "$status"
+                fi
+                consecutive_errors=$((consecutive_errors + 1))
+                echo "error $consecutive_errors in a row; backing off"
+                if [ "$consecutive_errors" -ge 10 ]; then
+                  echo "result=ERROR" >> "$GITHUB_OUTPUT"
+                  if [ "$status" -eq 0 ]; then status=1; fi
+                  exit "$status"
+                fi
+                sleep_seconds=120
+                ;;
+            esac
+
+            remaining=$((end - SECONDS))
+            if [ "$remaining" -le 0 ]; then
+              echo "result=$last_result" >> "$GITHUB_OUTPUT"
               exit 0
             fi
+            if [ "$sleep_seconds" -gt "$remaining" ]; then
+              sleep_seconds="$remaining"
+            fi
+            sleep "$sleep_seconds"
           done
 
-      - name: Notify micro launches
-        if: steps.attempt.outputs.micro == 'yes' && steps.attempt.outputs.micro_notified != 'yes'
+      - name: Notify pending launch events
+        if: always() && steps.attempt.outputs.pending_launch_notice == 'yes'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          body="Grabbed in Osaka:"
+          if [ -s launch-events.txt ]; then
+            body="$body
+          $(cat launch-events.txt)"
+          fi
           gh issue create \
-            --title "Oracle Micro machine grabbed" \
-            --body "A free E2.1.Micro instance was created in Osaka."
+            --title "Oracle free machine grabbed" \
+            --body "$body"
 
-      - name: Notify and stop once the A1 machine exists
-        if: steps.attempt.outputs.result == 'LAUNCHED' || steps.attempt.outputs.result == 'EXISTS'
+      - name: Notify and stop once everything is grabbed
+        if: always() && steps.attempt.outputs.result == 'COMPLETE'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # If the issue cannot be created this step fails before
+          # disabling, so the next run sees COMPLETE again and retries
+          # the notification instead of stopping silently.
           gh issue create \
-            --title "Oracle A1 machine is ready (${{ steps.attempt.outputs.result }})" \
-            --body "The muse-auto-approve instance now exists in Osaka. This workflow is disabling itself. Next step: install Docker over SSH, then sign in to muse.ai once on the machine."
+            --title "Oracle free machines are ready" \
+            --body "The Always Free set in Osaka is complete: A1 total 2 OCPU plus both E2.1.Micro machines. This workflow is disabling itself. Next step: install Docker over SSH, then sign in to muse.ai once on the machine."
           gh workflow disable "Oracle A1 capacity retry"
