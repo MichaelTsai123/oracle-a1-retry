@@ -8,13 +8,11 @@ Retries launching Oracle Cloud Always Free instances in Osaka
 - **VM.Standard.A1.Flex** — 2 OCPU / 12 GB first; if only a half-size
   1 OCPU / 6 GB fits, it grabs that and keeps retrying for a second
   1 OCPU / 6 GB until the A1 total reaches 2 OCPU. Ubuntu 24.04
-  Minimal (aarch64), 47 GB boot volume, public IP.
+  Minimal (aarch64), 50 GB boot volume, public IP.
 - **VM.Standard.E2.1.Micro** x2 — Ubuntu 24.04 Minimal (x86),
-  47 GB boot volume each, public IP.
+  50 GB boot volume each, public IP.
 
-All within the Always Free allowance: four machines x 47 GB = 188 GB,
-under the 200 GB total block storage cap. No paid resources, no
-account upgrade.
+Uses the image default boot volume (typically 50 GB); four machines use up to the 200 GB free storage allowance. Existing volumes in the root compartment are checked before launch. Verify other compartments and tenancy-wide usage separately. No account upgrade is performed.
 
 ## How it works
 
@@ -26,9 +24,7 @@ account upgrade.
 - `.github/workflows/oracle-a1-retry.yml` — a schedule fires every
   5 minutes, but each run loops for about 5h40m (GitHub often delays
   or drops scheduled runs), and the concurrency group queues the next
-  run to take over. Attempts normally wait 30-45 seconds (with
-  jitter). Consecutive 429 rate limits back off 60 -> 120 -> 300
-  seconds; a normal no-capacity result resets the staircase. Auth
+  run to take over. Only one launch per attempt, rotating full A1, half A1, then Micro while both are missing. Attempts wait 60-90 seconds; consecutive 429s back off 120 -> 240 -> 600 seconds plus jitter. Invalid configuration stops the run without retrying that request. Auth
   errors (401/403) fail immediately, other errors wait 120 seconds
   and stop the run after 10 in a row; a crash or unrecognized result
   counts as an error, never as no-capacity.
@@ -54,7 +50,7 @@ account upgrade.
 
 ## Notes
 
-- Public repo = unlimited free Actions minutes. Secrets stay hidden.
+- Public repositories use standard hosted runner allowances, subject to GitHub Actions usage policies. Secrets stay hidden.
 - GitHub scheduled runs can be delayed or dropped; the long loop and
   the queued next run cover that. A code change takes effect on the
   next run that starts, not in a run already in progress.
@@ -73,12 +69,11 @@ Always Free 免費機器，直到有容量為止。
 - **VM.Standard.A1.Flex** — 先搶 2 OCPU / 12 GB；如果只有半台
   1 OCPU / 6 GB 進得去，就先拿半台，再繼續搶第二台 1 OCPU / 6 GB，
   直到 A1 總量滿 2 OCPU。Ubuntu 24.04 Minimal（aarch64）、
-  47 GB 硬碟、公開 IP。
+  50 GB 硬碟、公開 IP。
 - **VM.Standard.E2.1.Micro** 兩台 — Ubuntu 24.04 Minimal（x86）、
-  各 47 GB 硬碟、公開 IP。
+  各 50 GB 硬碟、公開 IP。
 
-全部在 Always Free 免費額度內：四台 x 47 GB = 188 GB，低於硬碟
-合計上限 200 GB。不選付費資源、不升級帳號。
+採映像預設開機磁碟（通常 50 GB）；四台最多用完 200 GB 免費空間。建立前檢查根 compartment 已有磁碟；其他 compartment 的使用量需另外確認。不升級帳號。
 
 ## 怎麼運作
 
@@ -88,9 +83,7 @@ Always Free 免費機器，直到有容量為止。
   gitignore，裡面有 OCID，不要提交）。
 - `.github/workflows/oracle-a1-retry.yml` — 排程每 5 分鐘觸發，
   但每一輪自己迴圈約 5 小時 40 分（GitHub 排程常延遲或被丟棄），
-  下一輪會排隊接力。平常每 30-45 秒試一次（帶隨機抖動）；
-  連續吃 429 限流就階梯退避 60 → 120 → 300 秒，出現正常沒容量
-  就重置。認證錯誤（401/403）立刻失敗，其他錯誤等 120 秒、
+  下一輪會排隊接力。每輪最多一次建立請求，依序輪替完整 A1、半台 A1、Micro；平常間隔 60–90 秒，連續 429 退避 120 → 240 → 600 秒（另加抖動）；無效設定立即停止該輪。認證錯誤（401/403）立刻失敗，其他錯誤等 120 秒、
   連續 10 次停下這一輪；程式崩潰或結果看不懂一律算錯誤，
   不會被當成沒容量。
 - 搶到任何一台（Micro 或 A1）就立刻開 Issue 通知。全部到齊才
@@ -114,7 +107,7 @@ Always Free 免費機器，直到有容量為止。
 
 ## 注意
 
-- 公開 repo 的 Actions 免費無上限，Secrets 不會被看到。
+- 公開 repo 的標準 runner 額度仍受 GitHub Actions 使用政策約束，Secrets 不會被公開。
 - GitHub 排程有時延遲或被丟棄，靠長迴圈和排隊接力補上。
   改版只對之後新開始的輪次生效，正在跑的那輪不受影響。
 - 想停：Actions 分頁把 workflow Disable，

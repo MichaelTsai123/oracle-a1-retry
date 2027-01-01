@@ -3,12 +3,12 @@
 
 Credentials come only from environment variables (GitHub Actions Secrets).
 Prints exactly one result word on the last line:
-  COMPLETE / NO_CAPACITY / RATE_LIMITED / ERROR
+  COMPLETE / NO_CAPACITY / RATE_LIMITED / CONFIG_ERROR / ERROR
 Launch events are printed as MICRO_LAUNCHED <name> / A1_LAUNCHED <size>
 lines before the result word. Never prints OCIDs, account identifiers,
 or key material. Lookup results (availability domain, subnet, images)
 are cached in a local file for the duration of one workflow run so each
-attempt costs one list_instances call plus the launch calls themselves;
+attempt checks existing instances/storage and submits at most one launch call;
 the cache file holds OCIDs and must never be printed or committed.
 """
 import json
@@ -23,7 +23,6 @@ SSH_PUBLIC_KEY = (
 )
 A1_NAMES = ("muse-auto-approve", "muse-auto-approve-2")
 MICRO_NAMES = ("micro-1", "micro-2")
-BOOT_VOLUME_GB = 47  # 4 machines x 47 GB = 188 GB, under the 200 GB free cap
 CACHE_PATH = os.environ.get("ORACLE_LOOKUP_CACHE", ".oracle-lookup-cache.json")
 
 
@@ -57,9 +56,21 @@ def classify_service_error(exc) -> str:
         return "auth"
     if status == 429:
         return "rate_limited"
+    if status in (400, 404, 409):
+        return "configuration"
     if "capacity" in message or (status == 500 and code == "InternalError"):
         return "capacity"
     return "error"
+
+
+def print_safe_diagnostic(exc):
+    # Public logs: only known categories, never raw OCI messages.
+    message = str(getattr(exc, "message", "") or "").lower()
+    hints = ("boot volume", "bootvolume", "subnet", "image", "shape",
+             "availability domain", "ocpu", "memory", "limit", "quota",
+             "public ip", "ssh")
+    matches = [hint for hint in hints if hint in message]
+    print("configuration error categories: " + (", ".join(matches) or "unknown; check OCI console"))
 
 
 def a1_total_ocpus(instances) -> float:
@@ -91,7 +102,7 @@ def missing_names(instances, shape, candidate_names):
     missing_count = len(candidate_names) - len(existing)
     if missing_count <= 0:
         return []
-    used = {i.display_name for i in existing}
+    used = {i.display_name for i in instances}
     free_names = [n for n in candidate_names if n not in used]
     return free_names[:missing_count]
 
@@ -140,14 +151,13 @@ def launch(compute, tenancy, availability_domain, subnet_id, name, shape,
         source_details=oci.core.models.InstanceSourceViaImageDetails(
             source_type="image",
             image_id=image_id,
-            boot_volume_size_in_gbs=BOOT_VOLUME_GB,
         ),
         create_vnic_details=oci.core.models.CreateVnicDetails(
             subnet_id=subnet_id, assign_public_ip=True
         ),
         metadata={"ssh_authorized_keys": SSH_PUBLIC_KEY},
     )
-    return compute.launch_instance(details).data
+    return compute.launch_instance(details, retry_strategy=oci.retry.NoneRetryStrategy()).data
 
 
 def main() -> int:
@@ -157,10 +167,17 @@ def main() -> int:
     network = oci.core.VirtualNetworkClient(config)
     identity = oci.identity.IdentityClient(config)
     cache = load_cache()
+    home_region = lookup(cache, "home_region", lambda: next(
+        (r.region_name for r in identity.list_region_subscriptions(tenancy_id=tenancy).data
+         if r.is_home_region), None))
+    if home_region != config["region"]:
+        print("configuration error: selected region is not tenancy home region")
+        print("CONFIG_ERROR")
+        return 2
 
     instances = [
         i
-        for i in compute.list_instances(compartment_id=tenancy).data
+        for i in oci.pagination.list_call_get_all_results(compute.list_instances, compartment_id=tenancy).data
         if i.lifecycle_state not in ("TERMINATED", "TERMINATING")
     ]
 
@@ -178,7 +195,8 @@ def main() -> int:
         ).data[0].name
 
     def fetch_subnet_id():
-        subnets = network.list_subnets(compartment_id=tenancy).data
+        subnets = oci.pagination.list_call_get_all_results(network.list_subnets, compartment_id=tenancy).data
+        subnets = [s for s in subnets if not s.prohibit_public_ip_on_vnic and s.lifecycle_state == "AVAILABLE"]
         subnet = next(
             (s for s in subnets if s.display_name == "discord-duplicate-link-subnet"),
             None,
@@ -209,12 +227,54 @@ def main() -> int:
         print("ERROR")
         return 1
 
+    # At most one launch per attempt. Favor A1, but rotate Micro fairly.
+    attempt = max(1, int(os.environ.get("ORACLE_ATTEMPT", "1")))
+    micros_to_launch = missing_names(instances, "VM.Standard.E2.1.Micro", MICRO_NAMES)
+    attempts = a1_attempts(total_ocpus)
+    total_memory = sum(float(i.shape_config.memory_in_gbs or 0)
+                       for i in instances if i.shape == "VM.Standard.A1.Flex"
+                       and getattr(i, "shape_config", None))
+    attempts = [(cpu, mem) for cpu, mem in attempts if total_memory + mem <= 12]
+    if total_ocpus < 2 and not attempts:
+        print("configuration error: current A1 allocations cannot fit the requested target")
+        print("CONFIG_ERROR")
+        return 2
+    if attempts and micros_to_launch:
+        slot = (attempt - 1) % 3
+        if slot == 2:
+            attempts = []
+        else:
+            micros_to_launch = []
+            attempts = [attempts[min(slot, len(attempts) - 1)]]
+    elif attempts:
+        attempts = [attempts[(attempt - 1) % len(attempts)]]
+    micros_to_launch = micros_to_launch[:1]
+    if not attempts and not micros_to_launch:
+        print("configuration error: no safe launch candidate")
+        print("CONFIG_ERROR")
+        return 2
+
+    # Account for existing root-compartment boot and data volumes before
+    # creating another default 50 GB boot volume. Never delete or resize.
+    storage = oci.core.BlockstorageClient(config)
+    volumes = oci.pagination.list_call_get_all_results(
+        storage.list_volumes, compartment_id=tenancy).data
+    boot_volumes = oci.pagination.list_call_get_all_results(
+        storage.list_boot_volumes, availability_domain=availability_domain,
+        compartment_id=tenancy).data
+    used_gb = sum(int(v.size_in_gbs) for v in [*volumes, *boot_volumes]
+                  if v.lifecycle_state not in ("TERMINATED",))
+    if used_gb + 50 > 200:
+        print(f"configuration error: root storage budget would exceed 200 GB (used {used_gb} GB)")
+        print("CONFIG_ERROR")
+        return 2
+
     rate_limited = False
     hard_error = False
 
+    print(f"current allocation: A1 {total_ocpus:g} OCPU/{total_memory:g} GB, {micro_count} Micro, root storage {used_gb} GB")
+
     # The two free E2.1.Micro instances (separate allowance).
-    micros_to_launch = missing_names(
-        instances, "VM.Standard.E2.1.Micro", MICRO_NAMES)
     if micros_to_launch:
         micro_image_id = lookup(
             cache, "micro_image_id",
@@ -237,15 +297,17 @@ def main() -> int:
                 if kind == "rate_limited":
                     rate_limited = True
                     break
+                if kind == "configuration":
+                    print_safe_diagnostic(exc)
+                    print("CONFIG_ERROR")
+                    return 2
                 if kind == "error":
                     hard_error = True
                 continue
             print(f"MICRO_LAUNCHED {name}")
             micro_count += 1
 
-    # Always Free A1 allowance: full size first, half size as fallback,
-    # then keep going for the second half until the total reaches 2 OCPU.
-    attempts = a1_attempts(total_ocpus)
+    # A1 allocation: alternate full and half sizes across attempts.
     if attempts and not rate_limited:
         a1_image_id = lookup(
             cache, "a1_image_id",
@@ -277,6 +339,10 @@ def main() -> int:
                 if kind == "rate_limited":
                     rate_limited = True
                     break
+                if kind == "configuration":
+                    print_safe_diagnostic(exc)
+                    print("CONFIG_ERROR")
+                    return 2
                 if kind == "error":
                     hard_error = True
                 continue
@@ -315,6 +381,10 @@ if __name__ == "__main__":
             print(f"rate limited: {exc.status} {exc.code}")
             print("RATE_LIMITED")
             sys.exit(0)
+        if kind == "configuration":
+            print_safe_diagnostic(exc)
+            print("CONFIG_ERROR")
+            sys.exit(2)
         print(f"service error: {exc.status} {exc.code}")
         print("ERROR")
         sys.exit(1)
