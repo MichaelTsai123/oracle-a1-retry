@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "*/5 * * * *"
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - try_launch.py
+      - .github/workflows/oracle-a1-retry.yml
 
 concurrency:
   group: oracle-a1-retry
@@ -25,6 +30,9 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Test retry logic (offline)
+        run: python -m unittest -v test_try_launch.py
+
       - name: Install Oracle SDK
         run: pip install --quiet oci
 
@@ -45,9 +53,10 @@ jobs:
           #
           # Result handling per attempt (last line of try_launch.py):
           #   COMPLETE     A1 total 2 OCPU + both Micros: stop, notify.
-          #   NO_CAPACITY  wait 30s + up to 15s jitter, keep trying.
-          #   RATE_LIMITED staircase backoff 60 -> 120 -> 300s (capped)
+          #   NO_CAPACITY  wait 60-90s, keep trying.
+          #   RATE_LIMITED staircase backoff 120 -> 240 -> 600s (plus jitter)
           #                for consecutive 429s; NO_CAPACITY resets it.
+          #   CONFIG_ERROR invalid parameter: fail without resending.
           #   ERROR        auth errors fail immediately; other errors
           #                wait 120s and give up after 10 in a row.
           # A non-zero exit code or an unrecognized result is an ERROR,
@@ -61,21 +70,22 @@ jobs:
           while true; do
             if [ "$attempt" -gt 0 ] && [ "$SECONDS" -ge "$end" ]; then
               echo "result=$last_result" >> "$GITHUB_OUTPUT"
+              if [ "$last_result" = ERROR ]; then exit 1; fi
               exit 0
             fi
             attempt=$((attempt + 1))
             echo "--- attempt $attempt at $(date -u +%H:%M:%S) UTC ---"
             set +e
-            output="$(python3 try_launch.py)"
+            output="$(ORACLE_ATTEMPT="$attempt" python3 -u try_launch.py)"
             status=$?
             set -e
             echo "$output"
             result="$(printf '%s\n' "$output" | tail -n 1)"
-            if [ "$status" -ne 0 ]; then
+            if [ "$status" -ne 0 ] && [ "$result" != "CONFIG_ERROR" ]; then
               result=ERROR
             fi
             case "$result" in
-              COMPLETE|NO_CAPACITY|RATE_LIMITED|ERROR) ;;
+              COMPLETE|NO_CAPACITY|RATE_LIMITED|CONFIG_ERROR|ERROR) ;;
               *)
                 echo "unrecognized result '$result'; treating as ERROR"
                 result=ERROR
@@ -88,8 +98,8 @@ jobs:
             # result is covered by the completion issue below instead.
             events="$(printf '%s\n' "$output" \
               | grep -E '^(MICRO_LAUNCHED|A1_LAUNCHED) ' || true)"
-            if [ -n "$events" ] && [ "$result" != "COMPLETE" ]; then
-              printf '%s\n' "$events" >> launch-events.txt
+            if [ "$result" != "COMPLETE" ] && { [ -n "$events" ] || [ -s launch-events.txt ]; }; then
+              if [ -n "$events" ]; then printf '%s\n' "$events" >> launch-events.txt; fi
               if gh issue create \
                 --title "Oracle free machine grabbed" \
                 --body "Grabbed in Osaka:
@@ -112,19 +122,26 @@ jobs:
               NO_CAPACITY)
                 consecutive_errors=0
                 consecutive_rate_limits=0
-                sleep_seconds=$((30 + RANDOM % 16))
+                sleep_seconds=$((60 + RANDOM % 31))
                 ;;
               RATE_LIMITED)
                 consecutive_errors=0
                 consecutive_rate_limits=$((consecutive_rate_limits + 1))
                 case "$consecutive_rate_limits" in
-                  1) sleep_seconds=60 ;;
-                  2) sleep_seconds=120 ;;
-                  *) sleep_seconds=300 ;;
+                  1) sleep_seconds=120 ;;
+                  2) sleep_seconds=240 ;;
+                  *) sleep_seconds=600 ;;
                 esac
+                sleep_seconds=$((sleep_seconds + RANDOM % 31))
                 echo "rate limited $consecutive_rate_limits in a row; sleeping ${sleep_seconds}s"
                 ;;
+              CONFIG_ERROR)
+                echo "::error::OCI configuration rejected; stopping this run without retrying invalid parameters"
+                echo "result=CONFIG_ERROR" >> "$GITHUB_OUTPUT"
+                exit 2
+                ;;
               ERROR)
+                consecutive_rate_limits=0
                 if printf '%s\n' "$output" | grep -Eq '^auth error: (401|403)'; then
                   echo "auth error; failing immediately"
                   echo "result=ERROR" >> "$GITHUB_OUTPUT"
@@ -145,6 +162,7 @@ jobs:
             remaining=$((end - SECONDS))
             if [ "$remaining" -le 0 ]; then
               echo "result=$last_result" >> "$GITHUB_OUTPUT"
+              if [ "$last_result" = ERROR ]; then exit 1; fi
               exit 0
             fi
             if [ "$sleep_seconds" -gt "$remaining" ]; then
