@@ -16,6 +16,20 @@ Uses the image default boot volume (typically 50 GB); four machines use up to th
 
 ## How it works
 
+```mermaid
+flowchart TD
+    A[GitHub Actions schedule<br/>every 5 minutes] --> B[Long loop run<br/>about 5h40m, next run queued]
+    B --> C[Check what already exists]
+    C --> D{Anything missing?}
+    D -- No --> E[Disable workflow]
+    D -- Yes --> F[Try one launch<br/>full A1, half A1, then Micro]
+    F -- No capacity --> G[Wait 60-90s<br/>429 backoff 120/240/600s]
+    G --> C
+    F -- Grabbed --> H[Open GitHub Issue]
+    H --> C
+    F -- Auth error 401/403 --> I[Fail immediately]
+```
+
 - `try_launch.py` — one attempt: checks what already exists, then
   tries to launch whatever is missing. Credentials come only from
   environment variables. Logs never print OCIDs or account info.
@@ -76,6 +90,20 @@ Always Free 免費機器，直到有容量為止。
 採映像預設開機磁碟（通常 50 GB）；四台最多用完 200 GB 免費空間。建立前檢查根 compartment 已有磁碟；其他 compartment 的使用量需另外確認。不升級帳號。
 
 ## 怎麼運作
+
+```mermaid
+flowchart TD
+    A[GitHub Actions 排程<br/>每 5 分鐘觸發] --> B[長迴圈一輪約 5 小時 40 分<br/>下一輪排隊接力]
+    B --> C[檢查哪些機器已存在]
+    C --> D{還有缺的嗎?}
+    D -- 沒有 --> E[停用 workflow]
+    D -- 有 --> F[試一次建立<br/>完整 A1、半台 A1、Micro 輪替]
+    F -- 沒容量 --> G[等 60-90 秒<br/>429 退避 120/240/600 秒]
+    G --> C
+    F -- 搶到 --> H[開 GitHub Issue 通知]
+    H --> C
+    F -- 認證錯誤 401/403 --> I[立刻失敗]
+```
 
 - `try_launch.py` — 試一次：先確認哪些機器已存在，再補搶缺的。
   憑證只從環境變數讀，log 不印 OCID 和帳號資訊。可用區／子網路／
